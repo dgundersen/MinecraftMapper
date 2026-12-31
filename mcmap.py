@@ -26,6 +26,7 @@ import argparse
 import csv
 import fnmatch
 import gzip
+import json
 import os
 import re
 import struct
@@ -1191,6 +1192,10 @@ def debug_chunk(region_dir, bx, bz, opts):
         traceback.print_exc()
 
 
+# Rows processed at a time when shading and blending the map (limits memory use).
+BAND_ROWS = 256
+
+
 def parse_color(s):
     s = s.lstrip("#")
     return tuple(int(s[i:i + 2], 16) for i in (0, 2, 4)) + (255,)
@@ -1237,6 +1242,9 @@ def main():
                          "abandoned mineshafts)")
     ap.add_argument("--buried-rail-color", default=None, metavar="#RRGGBB",
                     help="With --rails all: color for covered rails (default: same as rails)")
+    ap.add_argument("--info-json", metavar="FILE",
+                    help="Also write details about the map (size, world coordinates of the "
+                         "top-left pixel, chunk counts, markers) to this JSON file")
     fg = ap.add_argument_group("finding blocks")
     fg.add_argument("--find", metavar="BLOCKS",
                     help="Comma-separated block names to locate, wildcards allowed, "
@@ -1374,43 +1382,47 @@ def main():
     px = W * Hh
     if px > 600_000_000:
         sys.exit(f"Map would be {W}x{Hh} pixels; use --bounds to render a smaller area.")
-    rgb = np.zeros((Hh, W, 3), dtype=np.uint8)
+    # A full-world map is 100+ million pixels, so everything below works in place or in bands
+    # of rows. Whole-map float arrays would need several GB of RAM.
+    chunk_count = len(chunks)
+    rgba = np.zeros((Hh, W, 4), dtype=np.uint8)
     height = np.zeros((Hh, W), dtype=np.int16)
-    valid = np.zeros((Hh, W), dtype=bool)
     water = np.zeros((Hh, W), dtype=bool)
-    for cx, cz, c_rgb, c_h, c_v, c_w in chunks:
+    while chunks:  # pop, so each chunk's memory is freed as it's copied
+        cx, cz, c_rgb, c_h, c_v, c_w = chunks.pop()
         x, z = (cx - min_cx) * 16, (cz - min_cz) * 16
-        rgb[z:z + 16, x:x + 16] = c_rgb
+        rgba[z:z + 16, x:x + 16, :3] = c_rgb
+        rgba[z:z + 16, x:x + 16, 3] = np.where(c_v, 255, 0)
         height[z:z + 16, x:x + 16] = c_h
-        valid[z:z + 16, x:x + 16] = c_v
         water[z:z + 16, x:x + 16] = c_w
-    del chunks
     origin_x, origin_z = min_cx * 16, min_cz * 16
 
     # ---- hill shading: light from the north-west, like in-game maps ----
     if not args.no_shade:
-        h = height.astype(np.float32)
-        nw = h.copy()
-        nw[1:, 1:] = h[:-1, :-1]
-        nv = valid.copy()
-        nv[1:, 1:] = valid[:-1, :-1]
-        dh = np.where(valid & nv, h - nw, 0)
-        f = np.clip(1.0 + dh * 0.06, 0.65, 1.3)
-        f[water] = 1.0
-        rgb = np.clip(rgb.astype(np.float32) * f[..., None], 0, 255).astype(np.uint8)
-        del h, nw, nv, dh, f
+        for row0 in range(0, Hh, BAND_ROWS):
+            row1 = min(row0 + BAND_ROWS, Hh)
+            first = max(row0, 1)  # the top row and left column have no north-west neighbor
+            if first >= row1 or W < 2:
+                continue
+            both = (rgba[first:row1, 1:, 3] > 0) & (rgba[first - 1:row1 - 1, :-1, 3] > 0)
+            dh = height[first:row1, 1:].astype(np.float32) - height[first - 1:row1 - 1, :-1]
+            f = np.clip(1.0 + np.where(both, dh, 0) * 0.06, 0.65, 1.3)
+            f[water[first:row1, 1:]] = 1.0
+            rgba[first:row1, 1:, :3] = np.clip(
+                rgba[first:row1, 1:, :3].astype(np.float32) * f[..., None], 0, 255).astype(np.uint8)
+    del height, water
 
     # ---- crop to requested bounds ----
     if args.bounds:
         bx1, bz1 = max(x1 - origin_x, 0), max(z1 - origin_z, 0)
         bx2, bz2 = min(x2 - origin_x + 1, W), min(z2 - origin_z + 1, Hh)
-        rgb, valid = rgb[bz1:bz2, bx1:bx2], valid[bz1:bz2, bx1:bx2]
+        rgba = rgba[bz1:bz2, bx1:bx2].copy()
         origin_x += bx1
         origin_z += bz1
 
-    alpha = np.where(valid, 255, 0).astype(np.uint8)
-    img = Image.fromarray(np.dstack([rgb, alpha]), "RGBA")
-    del rgb, valid, alpha, height, water
+    # copy(): otherwise the image keeps rgba's memory alive and copies it anyway when drawn on
+    img = Image.fromarray(rgba).copy()  # 4 x uint8 = RGBA
+    del rgba
 
     if args.scale != 1.0:
         size = (max(1, round(img.width * args.scale)), max(1, round(img.height * args.scale)))
@@ -1456,22 +1468,43 @@ def main():
             if args.radius:
                 R = args.radius * s
                 draw.ellipse([X - R, Z - R, X + R, Z + R], outline=(255, 255, 255, 200), width=2)
-    if not args.no_markers:
-        for label, mx, mz, color in read_markers(world, args.dimension):
-            X, Z = to_px(mx + 0.5, mz + 0.5)
-            if not (0 <= X < img.width and 0 <= Z < img.height):
-                continue
-            r = max(4, int(5 * min(s, 2)))
-            draw.ellipse([X - r, Z - r, X + r, Z + r], fill=color + (255,), outline=(255, 255, 255, 255),
-                         width=2)
-            draw.text((X + r + 3, Z - 6), f"{label} ({mx}, {mz})", fill=(255, 255, 255, 255),
-                      stroke_width=2, stroke_fill=(0, 0, 0, 255))
-    img = Image.alpha_composite(img, overlay)
+    markers = [] if args.no_markers else read_markers(world, args.dimension)
+    for label, mx, mz, color in markers:
+        X, Z = to_px(mx + 0.5, mz + 0.5)
+        if not (0 <= X < img.width and 0 <= Z < img.height):
+            continue
+        r = max(4, int(5 * min(s, 2)))
+        draw.ellipse([X - r, Z - r, X + r, Z + r], fill=color + (255,), outline=(255, 255, 255, 255),
+                     width=2)
+        draw.text((X + r + 3, Z - 6), f"{label} ({mx}, {mz})", fill=(255, 255, 255, 255),
+                  stroke_width=2, stroke_fill=(0, 0, 0, 255))
+    for top in range(0, img.height, BAND_ROWS):  # blend in place, a band at a time
+        band = (0, top, img.width, min(top + BAND_ROWS, img.height))
+        img.alpha_composite(overlay.crop(band), (0, top))
+    del overlay
 
     out = args.output or f"{base}_{args.dimension}.png"
     img.save(out, optimize=False)
     print(f"Saved {out}  ({img.width}x{img.height} px, {time.time() - t0:.1f}s)")
     print(f"Top-left pixel = block X {origin_x}, Z {origin_z}; {s:g} pixel(s) per block.")
+    if args.info_json:
+        info = {
+            "format": 1,
+            "image": os.path.basename(out),
+            "dimension": args.dimension,
+            "width": img.width,
+            "height": img.height,
+            "origin_x": origin_x,  # block coordinates of the top-left pixel
+            "origin_z": origin_z,
+            "pixels_per_block": s,
+            "regions": len(files),
+            "chunks": chunk_count,
+            "unreadable_chunks": errors,
+            "markers": [{"label": label, "x": mx, "z": mz} for label, mx, mz, _ in markers],
+        }
+        with open(args.info_json, "w", encoding="utf-8") as f:
+            json.dump(info, f, indent=2)
+            f.write("\n")
     if errors:
         print(f"Skipped {errors} unreadable chunk(s).")
     if args.list_unknown and unknown:
