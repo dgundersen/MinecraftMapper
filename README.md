@@ -1,6 +1,20 @@
 # MinecraftMapper
 Minecraft world map generator.
 
+```
+pip install -r requirements.txt
+python mcmap.py <world or region folder> -o overworld.png
+```
+
+A full map of a large world (about 9,600 x 12,300 blocks) needs roughly 1.4 GB of RAM.
+Use `--workers N` to limit how many CPU cores it uses.
+
+## Map details as JSON
+
+`--info-json FILE` also writes the map's size, scale, chunk counts, markers and the block
+coordinates of its top-left pixel (`origin_x`, `origin_z`). The top-left corner moves as the world is
+explored, so anything comparing two maps needs those to line them up.
+
 ## Rails
 
 Rails are drawn on the map (silver lines, with powered rails in gold and detector/activator rails in red).
