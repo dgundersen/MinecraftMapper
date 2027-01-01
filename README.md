@@ -9,6 +9,18 @@ python mcmap.py <world or region folder> -o overworld.png
 A full map of a large world (about 9,600 x 12,300 blocks) needs roughly 1.4 GB of RAM.
 Use `--workers N` to limit how many CPU cores it uses.
 
+## When chunks are missing
+
+Chunks that are only partly generated (the edge of the explored area) are left out on purpose. Anything
+else that can't be drawn is counted as a failure and reported with its location and the reason, including
+chunks whose format isn't recognized, which usually means a Minecraft update changed it.
+
+| Option | Meaning |
+| --- | --- |
+| `--diagnostics` | Always print the report: chunks by game version, what was skipped and why, failures |
+| `--error-log FILE` | Write every failed chunk and the reason to a file |
+| `--debug-chunk X Z` | Dump everything about the chunk at those block coordinates (from F3) |
+
 ## Map details as JSON
 
 `--info-json FILE` also writes the map's size, scale, chunk counts, markers and the block

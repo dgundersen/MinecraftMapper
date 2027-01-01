@@ -595,12 +595,50 @@ def palette_name(p):
     return name.strip().split(":", 1)[-1] or "air"
 
 
+# Every generation status Minecraft has used since 1.13. Anything else means the format changed.
+KNOWN_STATUSES = {
+    "empty", "structure_starts", "structure_references", "biomes", "noise", "surface", "carvers",
+    "liquid_carvers", "features", "initialize_light", "light", "spawn", "heightmaps", "full",
+    "noise_biomes", "terrain",  # 26.4
+    "base", "carved", "liquid_carved", "decorated", "lighted", "mobs_spawned", "finalized", "fullchunk",
+    "postprocessed",  # 1.13
+}
+
 # Generation steps at or after ore/feature placement (1.18+ names, then 1.13-1.17 names).
 # --find searches these chunks even if they aren't fully generated yet.
 FEATURES_DONE = {"features", "initialize_light", "light", "spawn", "full",
                  "decorated", "lighted", "mobs_spawned", "finalized", "fullchunk", "postprocessed"}
 
 _find_cache = {}
+
+FINISHED = {"full", "fullchunk", "postprocessed"}  # the last two are from 1.13
+
+
+class ChunkFormatError(Exception):
+    """A chunk parsed fine, but its contents don't look like any known chunk format."""
+
+
+def chunk_status(level):
+    """
+    (status, pending): the generation status without its namespace ('' if there is none), and
+    whether the chunk is finished but waiting for Minecraft to complete a format upgrade.
+
+    26.4 renamed "Status" to "status". When it upgrades an older chunk that no player has come
+    close to yet, it also saves it with an early status (noise_biomes) plus
+    "retrogen": {"target_status": "minecraft:full"}. Its blocks are all there; only biomes and
+    light are redone later. So the target is the status that matters. 1.18 did the same with
+    "below_zero_retrogen".
+    """
+    def clean(v):
+        return v.split(":")[-1] if isinstance(v, str) else ""
+
+    status = clean(level.get("Status")) or clean(level.get("status"))
+    if status not in FINISHED:
+        for key in ("retrogen", "below_zero_retrogen"):
+            entry = level.get(key)
+            if isinstance(entry, dict) and clean(entry.get("target_status")) == "full":
+                return "full", True
+    return status, False
 
 
 def find_match(name, patterns):
@@ -614,7 +652,8 @@ def find_match(name, patterns):
 def render_chunk(root, opts, unknown, found=None, cx=0, cz=0):
     """
     Returns (rgb[16,16,3] uint8, height[16,16] int16, valid[16,16] bool, water[16,16] bool)
-    or a string explaining why the chunk was skipped (not generated, no blocks, ...).
+    or a string explaining why the chunk was skipped (not generated, only air, ...).
+    Raises ChunkFormatError if the chunk should have been drawn but isn't understood.
     Arrays are indexed [z, x] within the chunk.
 
     If opts["find"] is set and `found` is a list, (block_name, int32[N,3] of x,y,z) entries
@@ -623,20 +662,30 @@ def render_chunk(root, opts, unknown, found=None, cx=0, cz=0):
     """
     dv = root.get("DataVersion", 0)
     level = root["Level"] if "Level" in root else root
-    status = str(level.get("Status", ""))
-    full = opts["include_partial"] or status.endswith("full")
+    status, _ = chunk_status(level)
+    if not status:
+        raise ChunkFormatError(f"no generation status (DataVersion {dv}, keys: "
+                               f"{', '.join(sorted(level))})")
+    if status not in KNOWN_STATUSES:
+        raise ChunkFormatError(f"unknown generation status '{status}' (DataVersion {dv})")
+    full = opts["include_partial"] or status in FINISHED
     patterns = opts.get("find")
     searching = bool(patterns) and found is not None \
-        and status.split(":")[-1] in FEATURES_DONE
-    skip_reason = f"not fully generated (Status '{status or 'none'}')"
+        and status in FEATURES_DONE
+    skip_reason = f"not fully generated (status '{status}')"
     if opts.get("find_only") and not searching:
         return "find-only"
+    if not full and (level.get("InhabitedTime") or 0) > 0:
+        # Only finished chunks count the time players spend near them.
+        raise ChunkFormatError(f"players have been here, but its status is '{status}' "
+                               f"(DataVersion {dv})")
     if not full and not searching:
         return skip_reason
 
     sections = level.get("sections") or level.get("Sections") or []
     spanning = dv < 2529  # before 20w17a (1.16), values could straddle longs
     parsed = {}
+    has_blocks = False
     for s in sections:
         y = s.get("Y")
         if y is None:
@@ -648,12 +697,17 @@ def render_chunk(root, opts, unknown, found=None, cx=0, cz=0):
             pal, data = s.get("Palette"), s.get("BlockStates")
         if not pal:
             continue
+        has_blocks = True
         names = [palette_name(p) for p in pal]
         if len(names) == 1 and names[0] in AIR:
             continue
         parsed[y] = (names, data)
+    if not has_blocks and dv >= 2860:  # 1.18+ stores every section, even ones with only air
+        keys = sorted({k for s in sections if isinstance(s, dict) for k in s})
+        raise ChunkFormatError(f"no block data in any of its {len(sections)} sections "
+                               f"(DataVersion {dv}, section keys: {', '.join(keys) or 'none'})")
     if not parsed:
-        return "no block data"
+        return "only air"
 
     lo, hi = min(parsed), max(parsed)
     H = (hi - lo + 1) * 16
@@ -784,8 +838,10 @@ class Stats:
         self.dv_ok = Counter()         # DataVersion -> chunks rendered
         self.dv_err = Counter()        # DataVersion -> chunks that failed after parsing
         self.skipped = Counter()       # reason -> chunks
+        self.pending = 0               # rendered chunks still waiting for a Minecraft upgrade
         self.errors = Counter()        # (stage, normalized message) -> chunks
         self.samples = {}              # same key -> [(cx, cz, full message), ...]
+        self.extents = {}              # same key -> [min cx, min cz, max cx, max cz]
         self.log = []                  # every failure, if --error-log was given
         self.unnamed = Counter()       # palette compound key-sets with no block name
         self.unnamed_samples = {}
@@ -796,10 +852,18 @@ class Stats:
         s = self.samples.setdefault(key, [])
         if len(s) < 3:
             s.append((cx, cz, msg))
+        self._extend(key, (cx, cz, cx, cz))
         if keep_log:
             self.log.append(f"chunk {cx},{cz} (blocks {cx * 16},{cz * 16})\t{stage}\t{msg}")
 
+    def _extend(self, key, box):
+        e = self.extents.setdefault(key, list(box))
+        e[:] = min(e[0], box[0]), min(e[1], box[1]), max(e[2], box[2]), max(e[3], box[3])
+
     def merge(self, o):
+        self.pending += o.pending
+        for k, box in o.extents.items():
+            self._extend(k, box)
         for a in ("compression", "dv_ok", "dv_err", "skipped", "errors"):
             getattr(self, a).update(getattr(o, a))
         for k, v in o.samples.items():
@@ -832,6 +896,10 @@ def process_region(path, opts):
             dv = root.get("DataVersion", 0) if isinstance(root, dict) else 0
             try:
                 r = render_chunk(root, opts, unknown, found, cx, cz)
+            except ChunkFormatError as e:
+                st.dv_err[dv] += 1
+                st.error("format", str(e), cx, cz, keep_log)
+                continue
             except Exception as e:
                 st.dv_err[dv] += 1
                 st.error("render", f"{type(e).__name__} at {_where(e)}: {e} (DataVersion {dv})",
@@ -843,6 +911,7 @@ def process_region(path, opts):
                 st.skipped[r] += 1
             else:
                 st.dv_ok[dv] += 1
+                st.pending += chunk_status(root["Level"] if "Level" in root else root)[1]
                 out.append((cx, cz) + r)
     except Exception as e:
         st.error("region", f"{os.path.basename(path)}: {type(e).__name__}: {e}", 0, 0, keep_log)
@@ -855,7 +924,8 @@ def process_region(path, opts):
 
 # Rough DataVersion -> release mapping, for the diagnostics report.
 _DV_RELEASES = [(1519, "1.13"), (1952, "1.14"), (2225, "1.15"), (2566, "1.16"), (2724, "1.17"),
-                (2860, "1.18"), (3105, "1.19"), (3463, "1.20"), (3953, "1.21+ / 26.x")]
+                (2860, "1.18"), (3105, "1.19"), (3463, "1.20"), (3953, "1.21+ / 26.x"),
+                (5023, "26.3"), (5116, "26.4")]
 
 
 def dv_label(dv):
@@ -875,6 +945,9 @@ def print_diagnostics(st, files_count, rendered):
         print("Rendered chunks by DataVersion:")
         for dv, n in sorted(st.dv_ok.items()):
             print(f"  {dv_label(dv):24s} {n:,}")
+    if st.pending:
+        print(f"  {st.pending:,} of these are waiting for Minecraft to finish upgrading them "
+              "(normal after an update; their blocks are complete)")
     if st.dv_err:
         print("Failed-to-render chunks by DataVersion:")
         for dv, n in sorted(st.dv_err.items()):
@@ -895,6 +968,9 @@ def print_diagnostics(st, files_count, rendered):
             ex = "; ".join(f"chunk {cx},{cz} = block {cx * 16},{cz * 16}"
                            for cx, cz, _m in st.samples[key])
             print(f"            e.g. {ex}")
+            x0, z0, x1, z1 = st.extents[key]
+            print(f"            all within blocks X {x0 * 16}..{x1 * 16 + 15}, "
+                  f"Z {z0 * 16}..{z1 * 16 + 15}")
     print("Tip: run with --debug-chunk X Z (block coords from F3) on a failing spot for a full dump.")
 
 
@@ -1139,7 +1215,9 @@ def debug_chunk(region_dir, bx, bz, opts):
     level = root["Level"] if "Level" in root else root
     print(f"  DataVersion: {dv_label(root.get('DataVersion', 0))}")
     print(f"  Layout: {'old (Level wrapper)' if 'Level' in root else 'new (1.18+)'}")
-    print(f"  Status: {level.get('Status')!r}")
+    status, pending = chunk_status(level)
+    print(f"  Status: {level.get('Status', level.get('status'))!r}"
+          + (f" -> treated as '{status}' (waiting for an upgrade)" if pending else ""))
     print(f"  Top-level keys: {sorted(root.keys())}")
     if "Level" in root:
         print(f"  Level keys: {sorted(level.keys())}")
@@ -1194,6 +1272,50 @@ def debug_chunk(region_dir, bx, bz, opts):
 
 # Rows processed at a time when shading and blending the map (limits memory use).
 BAND_ROWS = 256
+
+
+def count_chunks(paths):
+    """Chunks stored in the region files, from their headers alone (reads 4 KB per file)."""
+    total = 0
+    for path in paths:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+        if len(head) == 4096:
+            total += int(np.count_nonzero(np.frombuffer(head, dtype=">u4")))
+    return total
+
+
+def duration(seconds):
+    m, s = divmod(int(round(seconds)), 60)
+    return f"{m}m {s:02d}s" if m else f"{s}s"
+
+
+class Progress:
+    """
+    Progress while reading chunks. Redraws one line in a terminal. In a log file (Jenkins) it
+    prints a new line at every 5%, and at least every 30 seconds.
+    """
+
+    def __init__(self, total):
+        self.total, self.start = total, time.time()
+        self.tty = sys.stdout.isatty()
+        self.last_time, self.last_step = self.start, 0
+
+    def update(self, done, failed, extra=""):
+        now = time.time()
+        frac = min(done / self.total, 1.0) if self.total else 1.0
+        step = int(frac * 20)
+        if not self.tty and step == self.last_step and now - self.last_time < 30:
+            return
+        self.last_time, self.last_step = now, step
+        spent = now - self.start
+        line = f"  Chunk {done:,}/{self.total:,} ({frac:.0%}), {duration(spent)} elapsed"
+        if 0 < frac < 1:
+            line += f", about {duration(spent / frac - spent)} left"
+        if failed:
+            line += f", {failed:,} FAILED"
+        line += extra
+        print("\r" + line.ljust(100) if self.tty else line, end="" if self.tty else "\n", flush=True)
 
 
 def parse_color(s):
@@ -1329,23 +1451,35 @@ def main():
         sys.exit("No region files to render.")
 
     t0 = time.time()
-    print(f"Reading {len(files)} region file(s) from {region_dir} using {args.workers} worker(s)...")
+    total = count_chunks(files)  # with --bounds this includes chunks just outside them
+
+    def log(msg):
+        print(f"[{duration(time.time() - t0)}] {msg}", flush=True)
+
+    print(f"Reading {total:,} chunks in {len(files)} region file(s) from {region_dir} "
+          f"using {args.workers} worker(s)...", flush=True)
     if _lz4block is None:
         print("(lz4 package not installed - LZ4 chunks will use the slower built-in decoder)")
     chunks, unknown, stats, found = [], Counter(), Stats(), []
+    progress, done = Progress(total), 0
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        futs = [pool.submit(process_region, f, opts) for f in files]
-        for n, fut in enumerate(as_completed(futs), 1):
+        futs = {pool.submit(process_region, f, opts): f for f in files}
+        for fut in as_completed(futs):
             c, u, st, fnd = fut.result()
             chunks.extend(c)
             unknown.update(u)
             stats.merge(st)
             found.extend(fnd)
             hits = sum(len(a) for _, a in found)
-            done = sum(stats.dv_ok.values()) if args.find_only else len(chunks)
-            print(f"\r  {n}/{len(files)} regions, {done:,} chunks"
-                  + (f", {hits:,} matching block(s)" if args.find else ""), end="", flush=True)
-    print()
+            done += count_chunks([futs.pop(fut)])
+            progress.update(done, stats.error_count,
+                            f", {hits:,} matching block(s)" if args.find else "")
+    if progress.tty:
+        print()
+    if not args.find_only:
+        skipped = sum(stats.skipped.values())
+        log(f"Read {len(chunks) + skipped + stats.error_count:,} chunks: {len(chunks):,} rendered, "
+            f"{skipped:,} skipped normally (e.g. not fully generated), {stats.error_count:,} failed")
     veins = []
     base = os.path.basename(world.rstrip(os.sep))
     if base == "region":  # pointed at a region folder: name outputs after the world folder
@@ -1385,6 +1519,7 @@ def main():
     # A full-world map is 100+ million pixels, so everything below works in place or in bands
     # of rows. Whole-map float arrays would need several GB of RAM.
     chunk_count = len(chunks)
+    log(f"Assembling a {W:,} x {Hh:,} block map...")
     rgba = np.zeros((Hh, W, 4), dtype=np.uint8)
     height = np.zeros((Hh, W), dtype=np.int16)
     water = np.zeros((Hh, W), dtype=bool)
@@ -1399,6 +1534,7 @@ def main():
 
     # ---- hill shading: light from the north-west, like in-game maps ----
     if not args.no_shade:
+        log("Shading hills...")
         for row0 in range(0, Hh, BAND_ROWS):
             row1 = min(row0 + BAND_ROWS, Hh)
             first = max(row0, 1)  # the top row and left column have no north-west neighbor
@@ -1436,6 +1572,7 @@ def main():
     def to_px(bx, bz):
         return (bx - origin_x) * s, (bz - origin_z) * s
 
+    log("Drawing markers...")
     overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
     if args.grid and args.grid > 0:
@@ -1484,6 +1621,7 @@ def main():
     del overlay
 
     out = args.output or f"{base}_{args.dimension}.png"
+    log("Saving the PNG (can take a while for a large map)...")
     img.save(out, optimize=False)
     print(f"Saved {out}  ({img.width}x{img.height} px, {time.time() - t0:.1f}s)")
     print(f"Top-left pixel = block X {origin_x}, Z {origin_z}; {s:g} pixel(s) per block.")
@@ -1506,7 +1644,9 @@ def main():
             json.dump(info, f, indent=2)
             f.write("\n")
     if errors:
-        print(f"Skipped {errors} unreadable chunk(s).")
+        # The Jenkins pipeline reads this line.
+        print(f"Skipped {errors} unreadable chunk(s). They are blank on the map; "
+              "the reasons are in the diagnostics above.")
     if args.list_unknown and unknown:
         print("\nBlocks drawn with the default gray (add them to COLORS):")
         for name, n in unknown.most_common(40):
